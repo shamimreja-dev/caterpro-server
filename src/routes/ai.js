@@ -10,6 +10,31 @@ function limited(ip) {
   return arr.length > 20;
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function generateWithRetry(modelName, payload, apiKey, retries = 2) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify(payload),
+      }
+    );
+    if (resp.ok) return resp;
+
+    const text = await resp.text();
+    console.error("Gemini error", modelName, resp.status, text);
+
+    const retryable = resp.status === 503 || resp.status === 429;
+    if (!retryable || attempt === retries) {
+      return { ok: false, status: resp.status };
+    }
+    await sleep(500 * (attempt + 1));
+  }
+}
+
 r.post("/chat", wrap(async (req, res) => {
   if (limited(req.ip)) throw httpError(429, "Too many messages. Please wait a minute.");
   if (!process.env.GEMINI_API_KEY) throw httpError(503, "AI assistant is not configured");
@@ -34,13 +59,20 @@ Rules:
 CATALOG:
 ${catalog}`;
 
-  const model = process.env.GEMINI_MODEL || "gemini-2.0-flash";
-  const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY },
-    body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, generationConfig: { temperature: 0.4, maxOutputTokens: 600 } }),
-  });
-  if (!resp.ok) { console.error("Gemini error", resp.status, await resp.text()); throw httpError(502, "The AI service is unavailable right now"); }
+  const primaryModel = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+  const fallbackModel = process.env.GEMINI_FALLBACK_MODEL || "";
+  const payload = {
+    systemInstruction: { parts: [{ text: system }] },
+    contents,
+    generationConfig: { temperature: 0.4, maxOutputTokens: 600 },
+  };
+
+  let resp = await generateWithRetry(primaryModel, payload, process.env.GEMINI_API_KEY, 2);
+  if (!resp.ok && fallbackModel && fallbackModel !== primaryModel) {
+    resp = await generateWithRetry(fallbackModel, payload, process.env.GEMINI_API_KEY, 1);
+  }
+  if (!resp.ok) throw httpError(502, "The AI service is unavailable right now");
+
   const data = await resp.json();
   const reply = data.candidates?.[0]?.content?.parts?.map((p) => p.text).join("") || "Sorry, I could not come up with an answer. Please rephrase your question.";
   res.json({ reply });
